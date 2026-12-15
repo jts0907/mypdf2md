@@ -4,7 +4,15 @@ import streamlit as st
 import io
 import zipfile
 
-from converters import ConversionError, convert, count_image_markers
+import importlib
+
+import converters
+
+# Streamlit Cloud는 저장소가 바뀌어도 이미 불러온 모듈(converters)을 이전 판으로 쥐고 있는 경우가 있다.
+# 화면 코드만 새 판이 되면 새 함수를 찾지 못해 ImportError가 나므로, 실행할 때마다 다시 읽는다.
+importlib.reload(converters)
+
+from converters import ConversionError, convert, count_image_markers  # noqa: E402
 
 # ── 로깅 설정 ────────────────────────────────────────────────
 # 상세 오류(traceback)는 서버 로그에만 기록하고, 사용자 화면에는 노출하지 않는다.
