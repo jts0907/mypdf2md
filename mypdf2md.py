@@ -4,7 +4,7 @@ import streamlit as st
 import io
 import zipfile
 
-from converters import ConversionError, convert
+from converters import ConversionError, convert, count_image_markers
 
 # ── 로깅 설정 ────────────────────────────────────────────────
 # 상세 오류(traceback)는 서버 로그에만 기록하고, 사용자 화면에는 노출하지 않는다.
@@ -163,6 +163,10 @@ if uploaded_files:
                     st.error("텍스트를 추출할 수 없습니다. 스캔 이미지 PDF이거나 텍스트가 없는 파일일 수 있습니다.")
                 else:
                     st.success(f"변환 완료 ({len(md_text):,}자)")
+                    n_img = count_image_markers(md_text)
+                    if n_img:
+                        st.warning(f"텍스트로 변환되지 않은 그림 {n_img}개가 있습니다. "
+                                   "표가 그림으로 들어 있을 수 있으니 결과의 \"[그림 …]\" 표시 위치를 원본과 대조하세요.")
 
                     col1, col2 = st.columns(2)
 

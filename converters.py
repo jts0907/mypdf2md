@@ -3,6 +3,7 @@
 Streamlit 화면 코드(mypdf2md.py)와 분리해 두어, 화면 없이도 시험할 수 있게 한다.
 """
 
+import contextvars
 import io
 import re
 import zipfile
@@ -13,6 +14,29 @@ import pdfplumber
 
 class ConversionError(Exception):
     """사용자에게 그대로 보여 줄 수 있는 변환 오류."""
+
+
+# ── 공통: 변환되지 않은 그림 표시 ─────────────────────────────
+# 그림은 글자로 바꿀 수 없으므로 조용히 건너뛰지 않고 그 자리에 표시를 남긴다.
+# 표가 그림으로 들어 있는 문서(고시 별표 등)에서 내용이 없는 것처럼 보이는 일을 막기 위함이다.
+IMAGE_MARKER_PREFIX = "[그림 "
+
+_images = contextvars.ContextVar("images")
+
+
+def _image_marker(label: str) -> str:
+    found = _images.get()
+    found.append(label)
+    return f"{IMAGE_MARKER_PREFIX}{len(found)}: {label}. 텍스트로 변환되지 않음, 원본에서 확인 필요]"
+
+
+def _image_warning(n: int) -> str:
+    return (f"> ⚠️ 이 문서에는 텍스트로 변환되지 않은 그림 {n}개가 있습니다. "
+            "표가 그림으로 들어 있을 수 있으니 \"[그림 …]\" 표시 위치의 내용은 원본에서 확인하세요.\n\n")
+
+
+def count_image_markers(md_text: str) -> int:
+    return len(re.findall(r"\[그림 \d+: ", md_text))
 
 
 # ── 공통: 표 → 마크다운 ───────────────────────────────────────
@@ -42,8 +66,22 @@ def table_to_markdown(table: list) -> str:
 
 
 # ── PDF ──────────────────────────────────────────────────────
+# 로고나 작은 아이콘은 표시하지 않는다(가로 100pt 이상, 세로 50pt 이상만)
+_MIN_IMG_W, _MIN_IMG_H = 100, 50
+
+
 def pdf_to_markdown(file_bytes: bytes) -> str:
     """쪽마다 본문 줄과 표를 세로 위치 순서대로 섞어 출력한다(읽는 순서 보존)."""
+    token = _images.set([])
+    try:
+        md = _pdf_to_markdown(file_bytes)
+        n = len(_images.get())
+    finally:
+        _images.reset(token)
+    return (_image_warning(n) + md) if n else md
+
+
+def _pdf_to_markdown(file_bytes: bytes) -> str:
     md_blocks = []
 
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
@@ -52,8 +90,10 @@ def pdf_to_markdown(file_bytes: bytes) -> str:
         for page_num, page in enumerate(pdf.pages, start=1):
             tables = page.find_tables()
             table_bboxes = [t.bbox for t in tables]
+            big_images = [im for im in page.images
+                          if (im["x1"] - im["x0"]) >= _MIN_IMG_W and (im["bottom"] - im["top"]) >= _MIN_IMG_H]
 
-            if not table_bboxes:
+            if not table_bboxes and not big_images:
                 page_text = (page.extract_text() or "").strip()
                 if page_text:
                     md_blocks.append(page_text)
@@ -82,6 +122,9 @@ def pdf_to_markdown(file_bytes: bytes) -> str:
                         md = table_to_markdown(data)
                         if md:
                             items.append((t.bbox[1], 1, "\n" + md + "\n"))
+
+                for im in big_images:
+                    items.append((im["top"], 2, _image_marker(f"{page_num}쪽 그림")))
 
                 items.sort(key=lambda it: (it[0], it[1]))
                 page_md = "\n".join(it[2] for it in items).strip()
@@ -118,11 +161,28 @@ def _run_text(t_el) -> str:
 
 
 def _paragraph_parts(p_el):
-    """문단 하나를 ('text', 문자열) 또는 ('table', 표요소) 조각 목록으로 나눈다.
+    """문단 하나를 ('text', 문자열), ('table', 표요소), ('image', 그림참조) 조각 목록으로 나눈다.
 
-    표는 문단의 run 안에 들어 있으므로, 표 앞뒤 글자를 따로 떼어 순서를 지킨다.
+    표와 그림은 문단의 run 안에 들어 있으므로, 앞뒤 글자를 따로 떼어 순서를 지킨다.
+    머리말과 꼬리말(ctrl 안의 그림, 예: 기관 로고)은 본문이 아니므로 보지 않는다.
     """
     parts, buf = [], []
+
+    def flush():
+        if "".join(buf).strip():
+            parts.append(("text", "".join(buf)))
+        buf.clear()
+
+    def pics(el):
+        # 묶음 개체(container) 안의 그림까지 찾는다
+        name = _local(el.tag)
+        if name == "pic":
+            img = next((d for d in el.iter() if _local(d.tag) == "img"), None)
+            yield img.get("binaryItemIDRef", "") if img is not None else ""
+        elif name == "container":
+            for c in el:
+                yield from pics(c)
+
     for run in p_el:
         if _local(run.tag) != "run":
             continue
@@ -131,10 +191,12 @@ def _paragraph_parts(p_el):
             if name == "t":
                 buf.append(_run_text(child))
             elif name == "tbl":
-                if "".join(buf).strip():
-                    parts.append(("text", "".join(buf)))
-                buf = []
+                flush()
                 parts.append(("table", child))
+            elif name in ("pic", "container"):
+                for ref in pics(child):
+                    flush()
+                    parts.append(("image", ref))
     if "".join(buf).strip():
         parts.append(("text", "".join(buf)))
     return parts
@@ -152,6 +214,8 @@ def _cell_text(tc_el) -> str:
             for kind, val in _paragraph_parts(p):
                 if kind == "text":
                     lines.append(val)
+                elif kind == "image":
+                    lines.append(_image_marker(_bin_name(val)))
                 else:
                     for row in _table_grid(val):
                         cells = [c.replace("\n", " ").strip() for c in row]
@@ -205,6 +269,23 @@ def _table_grid(tbl_el) -> list:
     return grid
 
 
+_bin_names = contextvars.ContextVar("bin_names")
+
+
+def _bin_name(ref: str) -> str:
+    """그림 참조 ID를 BinData 파일 이름으로 바꾼다. 못 찾으면 ID를 그대로 쓴다."""
+    href = _bin_names.get({}).get(ref, "")
+    return href.rsplit("/", 1)[-1] if href else (ref or "이름 없음")
+
+
+def _manifest(zf: zipfile.ZipFile) -> dict:
+    try:
+        hpf = ET.fromstring(zf.read("Contents/content.hpf"))
+    except (KeyError, ET.ParseError):
+        return {}
+    return {it.get("id"): it.get("href", "") for it in hpf.iter() if _local(it.tag) == "item"}
+
+
 def _section_paths(zf: zipfile.ZipFile) -> list:
     """본문 순서: content.hpf의 spine을 따르고, 없으면 section 번호순."""
     names = zf.namelist()
@@ -232,6 +313,16 @@ def _section_paths(zf: zipfile.ZipFile) -> list:
 
 
 def hwpx_to_markdown(file_bytes: bytes) -> str:
+    t_img = _images.set([])
+    try:
+        md = _hwpx_to_markdown(file_bytes)
+        n = len(_images.get())
+    finally:
+        _images.reset(t_img)
+    return (_image_warning(n) + md) if n else md
+
+
+def _hwpx_to_markdown(file_bytes: bytes):
     try:
         zf = zipfile.ZipFile(io.BytesIO(file_bytes))
     except zipfile.BadZipFile:
@@ -242,6 +333,7 @@ def hwpx_to_markdown(file_bytes: bytes) -> str:
         if total > _MAX_XML_BYTES:
             raise ConversionError("압축을 푼 크기가 너무 커서 변환하지 않았습니다.")
 
+        _bin_names.set(_manifest(zf))
         md_blocks = []
         for path in _section_paths(zf):
             try:
@@ -255,6 +347,8 @@ def hwpx_to_markdown(file_bytes: bytes) -> str:
                 for kind, val in _paragraph_parts(p):
                     if kind == "text":
                         md_blocks.append(val.rstrip())
+                    elif kind == "image":
+                        md_blocks.append(_image_marker(_bin_name(val)))
                     else:
                         md = table_to_markdown(_table_grid(val))
                         if md:
