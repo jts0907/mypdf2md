@@ -346,15 +346,22 @@ def _hwpx_to_markdown(file_bytes: bytes):
                     continue
                 for kind, val in _paragraph_parts(p):
                     if kind == "text":
-                        md_blocks.append(val.rstrip())
+                        # 문단 안의 줄바꿈(Shift+Enter)도 마크다운에서는 한 줄로 붙으므로 줄마다 따로 둔다.
+                        # 앞 공백은 지운다: 빈 줄 뒤에 4칸 이상 들여 쓴 줄은 마크다운에서 코드 블록이 된다.
+                        # 공백뿐인 줄(전각 공백 포함)은 빈 줄로 이미 구분되므로 버린다.
+                        for line in val.split("\n"):
+                            line = line.strip()
+                            if line:
+                                md_blocks.append(line)
                     elif kind == "image":
                         md_blocks.append(_image_marker(_bin_name(val)))
                     else:
                         md = table_to_markdown(_table_grid(val))
                         if md:
-                            md_blocks.append("\n" + md + "\n")
+                            md_blocks.append(md)
 
-    return "\n".join(md_blocks).strip()
+    # 문단(표, 그림 표시 포함)마다 빈 줄을 넣어, 마크다운 뷰어에서 문단이 붙어 보이지 않게 한다.
+    return "\n\n".join(md_blocks).strip()
 
 
 def convert(file_name: str, file_bytes: bytes) -> str:
