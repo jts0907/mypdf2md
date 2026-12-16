@@ -1,4 +1,5 @@
 import logging
+import traceback
 
 import streamlit as st
 import io
@@ -116,7 +117,9 @@ footer { visibility: hidden; }
 
 # ── 변환 (파일 내용 기준 캐싱) ─────────────────────────────────
 # 변환 로직은 converters.py에 있다. 같은 파일은 한 번만 변환하고 재실행 시 캐시를 쓴다.
-@st.cache_data(show_spinner=False, max_entries=50)
+# 캐시는 모든 세션이 함께 쓰는 서버 메모리에 남으므로 보관 시간을 10분으로 제한한다.
+# (탭을 닫은 뒤에도 변환 결과가 오래 남지 않게 하기 위함)
+@st.cache_data(show_spinner=False, max_entries=50, ttl=600)
 def convert_cached(file_name: str, file_bytes: bytes) -> str:
     return convert(file_name, file_bytes)
 
@@ -208,9 +211,14 @@ if uploaded_files:
             except ConversionError as e:
                 # 원인을 알 수 있는 오류는 그 내용을 그대로 보여 준다
                 st.error(str(e))
-            except Exception:
-                # 상세 오류는 서버 로그에만 기록 (화면에는 예외 객체를 노출하지 않음)
-                logger.exception("변환 실패: %s", uploaded_file.name)
+            except Exception as e:
+                # 서버 로그에는 오류 종류와 코드 위치만 남긴다.
+                # 파일명과 오류 메시지는 문서 제목이나 내용 일부를 담을 수 있어 기록하지 않는다.
+                logger.error(
+                    "변환 실패(%s)\n%s",
+                    type(e).__name__,
+                    "".join(traceback.format_tb(e.__traceback__)),
+                )
                 st.error("변환 중 오류가 발생했습니다. 텍스트 기반 PDF이거나 정상적인 HWPX 파일인지 확인 후 다시 시도해 주세요.")
 
     # ── ZIP 일괄 다운로드 (성공 2건 이상일 때만 노출) ──────────────
